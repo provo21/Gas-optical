@@ -189,6 +189,28 @@ app.add_middleware(
 
 app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
 
+
+class ForwardedProtoMiddleware:
+    """Pure-ASGI: when the TLS-terminating proxy (Railway edge) says the client used
+    https, set scope["scheme"]="https" so request.url, and therefore the x402
+    resource.url in 402 responses, is https://. Touches nothing else. Added last so
+    it is the outermost middleware and runs before PaymentMiddlewareASGI."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            for name, value in scope.get("headers", []):
+                if name == b"x-forwarded-proto":
+                    if value.split(b",")[0].strip().lower() == b"https":
+                        scope = dict(scope, scheme="https" if scope["type"] == "http" else "wss")
+                    break
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(ForwardedProtoMiddleware)
+
 CHAINS = {
     "base": "https://mainnet.base.org",
     "ethereum": "https://eth.llamarpc.com",

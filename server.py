@@ -6,7 +6,7 @@ from collections import deque
 
 import httpx
 from cdp.x402 import create_facilitator_config
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
 from fastapi.responses import JSONResponse
@@ -18,6 +18,7 @@ from x402.extensions.bazaar import (
 from x402.http import HTTPFacilitatorClient, PaymentOption
 from x402.http.middleware.fastapi import PaymentMiddlewareASGI
 from x402.http.types import RouteConfig
+from x402.http.utils import decode_payment_response_header
 from x402.mechanisms.evm.exact import ExactEvmServerScheme
 from x402.server import x402ResourceServer
 
@@ -26,6 +27,8 @@ PAY_TO = os.environ.get("X402_PAY_TO", "0x00000000000000000000000000000000000000
 PUBLIC_URL = os.environ.get(
     "PUBLIC_URL", "https://gas-optical-production-30aa.up.railway.app"
 )
+# Free Base Sepolia sandbox (testnet USDC) for builders to try their client first.
+SANDBOX_URL = os.environ.get("X402_SANDBOX_URL", "").strip()
 ORACLE_LOG_DIR = os.environ.get("ORACLE_LOG_DIR", "/tmp/oracle_logs")
 ORACLE_SUMMARY_FILE = os.path.join(ORACLE_LOG_DIR, "daily_summary.json")
 
@@ -40,7 +43,7 @@ routes = {
     "GET /gas": RouteConfig(
         accepts=[
             PaymentOption(
-                scheme="exact", pay_to=PAY_TO, price="$0.0001", network=NETWORK
+                scheme="exact", pay_to=PAY_TO, price="$0.001", network=NETWORK
             )
         ],
         mime_type="application/json",
@@ -68,7 +71,7 @@ routes = {
     "GET /eth-price": RouteConfig(
         accepts=[
             PaymentOption(
-                scheme="exact", pay_to=PAY_TO, price="$0.0001", network=NETWORK
+                scheme="exact", pay_to=PAY_TO, price="$0.001", network=NETWORK
             )
         ],
         mime_type="application/json",
@@ -88,7 +91,7 @@ routes = {
     "GET /block-number": RouteConfig(
         accepts=[
             PaymentOption(
-                scheme="exact", pay_to=PAY_TO, price="$0.0001", network=NETWORK
+                scheme="exact", pay_to=PAY_TO, price="$0.001", network=NETWORK
             )
         ],
         mime_type="application/json",
@@ -108,7 +111,7 @@ routes = {
     "GET /gas-predict": RouteConfig(
         accepts=[
             PaymentOption(
-                scheme="exact", pay_to=PAY_TO, price="$0.0005", network=NETWORK
+                scheme="exact", pay_to=PAY_TO, price="$0.001", network=NETWORK
             )
         ],
         mime_type="application/json",
@@ -168,6 +171,44 @@ routes = {
             ),
         ),
     ),
+    "GET /x402-test": RouteConfig(
+        accepts=[
+            PaymentOption(
+                scheme="exact", pay_to=PAY_TO, price="$0.001", network=NETWORK
+            )
+        ],
+        mime_type="application/json",
+        description="Use this to test your x402 client end to end on Base mainnet for $0.001 USDC. Returns a JSON receipt echoing what your client sent and what settled. Stores no data.",
+        service_name="x402 Client Test",
+        tags=["x402", "test", "receipt", "base", "usdc", "developer"],
+        extensions=declare_discovery_extension(
+            input={},
+            input_schema={
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+            output=OutputConfig(
+                example={
+                    "ok": True,
+                    "x402Version": 2,
+                    "scheme": "exact",
+                    "network": "eip155:8453",
+                    "asset": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+                    "amount": "1000",
+                    "payer": "0x1111111111111111111111111111111111111111",
+                    "settlement": {
+                        "success": True,
+                        "transaction": "0xabc123",
+                        "network": "eip155:8453",
+                        "payer": "0x1111111111111111111111111111111111111111",
+                    },
+                    "stored": False,
+                    "timestamp": 1710000000,
+                }
+            ),
+        ),
+    ),
 }
 
 app = FastAPI(
@@ -188,6 +229,64 @@ app.add_middleware(
 )
 
 app.add_middleware(PaymentMiddlewareASGI, routes=routes, server=server)
+
+
+class X402TestReceiptMiddleware:
+    """Pure-ASGI, /x402-test only: after PaymentMiddlewareASGI settles, copy the
+    facilitator's settlement result (PAYMENT-RESPONSE header) into the JSON receipt
+    body so builders see the tx hash. Any other path, non-200, or parse problem
+    passes the original response through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/x402-test":
+            await self.app(scope, receive, send)
+            return
+        start = None
+        chunks = []
+
+        async def wrapped_send(message):
+            nonlocal start
+            if message["type"] == "http.response.start":
+                start = message
+                return
+            if message["type"] == "http.response.body":
+                chunks.append(message.get("body", b""))
+                if message.get("more_body", False):
+                    return
+                body = b"".join(chunks)
+                headers = list(start.get("headers", []))
+                if start.get("status") == 200:
+                    pr = next((v for k, v in headers if k.lower() == b"payment-response"), None)
+                    if pr is not None:
+                        try:
+                            settle = decode_payment_response_header(pr.decode("ascii"))
+                            data = json.loads(body)
+                            data["settlement"] = {
+                                "success": settle.success,
+                                "transaction": settle.transaction or None,
+                                "network": settle.network,
+                                "payer": settle.payer,
+                                "amount": settle.amount,
+                            }
+                            if not data.get("payer") and settle.payer:
+                                data["payer"] = settle.payer
+                            body = json.dumps(data).encode()
+                            headers = [(k, v) for k, v in headers if k.lower() != b"content-length"]
+                            headers.append((b"content-length", str(len(body)).encode()))
+                        except Exception:
+                            pass
+                await send(dict(start, headers=headers))
+                await send({"type": "http.response.body", "body": body, "more_body": False})
+                return
+            await send(message)
+
+        await self.app(scope, receive, wrapped_send)
+
+
+app.add_middleware(X402TestReceiptMiddleware)
 
 
 class ForwardedProtoMiddleware:
@@ -232,11 +331,12 @@ KNOWN_WHALE_WALLETS = {
 
 # x402 payment metadata for the OpenAPI spec (x402scan discovery).
 PAID_PATHS = {
-    "/gas": {"amount": "0.0001", "asset": "USDC", "network": "base", "summary": "Live multi-chain gas prices"},
-    "/eth-price": {"amount": "0.0001", "asset": "USDC", "network": "base", "summary": "Live ETH price in USD"},
-    "/block-number": {"amount": "0.0001", "asset": "USDC", "network": "base", "summary": "Latest Base block number"},
-    "/gas-predict": {"amount": "0.0005", "asset": "USDC", "network": "base", "summary": "One-hour Base gas forecast"},
+    "/gas": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Live multi-chain gas prices"},
+    "/eth-price": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Live ETH price in USD"},
+    "/block-number": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Latest Base block number"},
+    "/gas-predict": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "One-hour Base gas forecast"},
     "/whale-watch": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Large Base whale transfers"},
+    "/x402-test": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "x402 client test: JSON receipt of what was sent and settled"},
 }
 
 PAYMENT_402 = {
@@ -262,7 +362,8 @@ def custom_openapi():
     schema.setdefault("info", {})["x-guidance"] = (
         "Start with free GET /oracle for catalog and agent status. "
         "Then pay via x402 on Base to call GET /gas, GET /eth-price, GET /block-number, "
-        "GET /gas-predict, or GET /whale-watch."
+        "GET /gas-predict, or GET /whale-watch ($0.001 USDC each). "
+        "Test your x402 client with GET /x402-test ($0.001), which returns a JSON receipt."
     )
     for path, op in schema.get("paths", {}).items():
         if path not in PAID_PATHS:
@@ -480,6 +581,29 @@ async def whale_watch():
     return _cache_set("whale-watch", payload, ttl=15)
 
 
+@app.get("/x402-test")
+async def x402_test(request: Request):
+    """Paid $0.001 test route. Echoes the verified x402 payment; stores nothing.
+    The settlement result is added by X402TestReceiptMiddleware after settle."""
+    payload = getattr(request.state, "payment_payload", None)
+    reqs = getattr(request.state, "payment_requirements", None)
+    inner = (payload.payload if payload is not None else None) or {}
+    auth = inner.get("authorization") or (inner.get("permit2Authorization") or {})
+    payer = auth.get("from") if isinstance(auth, dict) else None
+    return {
+        "ok": True,
+        "x402Version": payload.x402_version if payload is not None else None,
+        "scheme": reqs.scheme if reqs is not None else None,
+        "network": reqs.network if reqs is not None else None,
+        "asset": reqs.asset if reqs is not None else None,
+        "amount": reqs.amount if reqs is not None else None,
+        "payTo": reqs.pay_to if reqs is not None else None,
+        "payer": payer,
+        "stored": False,
+        "timestamp": int(time.time()),
+    }
+
+
 @app.get("/oracle")
 async def oracle():
     """Free discovery endpoint. Catalog + last Oracle sidecar if present."""
@@ -497,16 +621,25 @@ async def oracle():
         "pay_asset": "USDC",
         "guidance": (
             "This route is free. Live data is paid via x402 on Base. "
-            "Call GET /gas ($0.0001), GET /eth-price ($0.0001), GET /block-number ($0.0001), "
-            "GET /gas-predict ($0.0005), or GET /whale-watch ($0.001)."
+            "Call GET /gas, GET /eth-price, GET /block-number, GET /gas-predict, or "
+            "GET /whale-watch for $0.001 USDC each. New to x402? Pay test USDC on the free "
+            "Base Sepolia sandbox first (see sandbox), then call GET /x402-test ($0.001 on "
+            "Base mainnet), which returns a JSON receipt of what your client sent and what settled."
         ),
         "paid_endpoints": [
-            {"method": "GET", "path": "/gas", "url": f"{PUBLIC_URL}/gas", "price_usd": "0.0001"},
-            {"method": "GET", "path": "/eth-price", "url": f"{PUBLIC_URL}/eth-price", "price_usd": "0.0001"},
-            {"method": "GET", "path": "/block-number", "url": f"{PUBLIC_URL}/block-number", "price_usd": "0.0001"},
-            {"method": "GET", "path": "/gas-predict", "url": f"{PUBLIC_URL}/gas-predict", "price_usd": "0.0005"},
+            {"method": "GET", "path": "/gas", "url": f"{PUBLIC_URL}/gas", "price_usd": "0.001"},
+            {"method": "GET", "path": "/eth-price", "url": f"{PUBLIC_URL}/eth-price", "price_usd": "0.001"},
+            {"method": "GET", "path": "/block-number", "url": f"{PUBLIC_URL}/block-number", "price_usd": "0.001"},
+            {"method": "GET", "path": "/gas-predict", "url": f"{PUBLIC_URL}/gas-predict", "price_usd": "0.001"},
             {"method": "GET", "path": "/whale-watch", "url": f"{PUBLIC_URL}/whale-watch", "price_usd": "0.001"},
+            {"method": "GET", "path": "/x402-test", "url": f"{PUBLIC_URL}/x402-test", "price_usd": "0.001"},
         ],
+        "sandbox": {
+            "network": "eip155:84532",
+            "asset": "USDC (Base Sepolia test USDC)",
+            "url": SANDBOX_URL or None,
+            "status": "live" if SANDBOX_URL else "coming soon",
+        },
         "oracle_sidecar": sidecar,
         "timestamp": int(time.time()),
     }
@@ -522,8 +655,9 @@ async def well_known_x402():
             f"{PUBLIC_URL}/block-number",
             f"{PUBLIC_URL}/gas-predict",
             f"{PUBLIC_URL}/whale-watch",
+            f"{PUBLIC_URL}/x402-test",
         ],
-        "instructions": "Start free at GET /oracle. Pay $0.0001 USDC on Base for gas/price/block; $0.0005 for gas prediction; $0.001 for whale-watch. See PAYMENT-REQUIRED header.",
+        "instructions": "Start free at GET /oracle. Pay $0.001 USDC on Base for any route; GET /x402-test returns a JSON receipt for testing your x402 client. See PAYMENT-REQUIRED header.",
     }
     return JSONResponse(manifest)
 

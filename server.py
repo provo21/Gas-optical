@@ -1,6 +1,7 @@
 # server.py
 import json
 import os
+import re
 import time
 from collections import deque
 
@@ -216,6 +217,9 @@ app = FastAPI(
     description="Live gas prices across Base, Ethereum, Arbitrum, and Optimism, plus ETH price, block number, gas prediction, and large Base whale transfers. Paid via x402 on Base mainnet. Free discovery at GET /oracle.",
     version="1.6.0",
     contact={"email": "gas@optical.example"},
+    # Do not 307 "/gas/" -> "/gas": the x402 SDK treats "/gas/" as the paid route, verifies the
+    # payment, sees a 307 (<400) and SETTLES. With redirects off the app answers 404 instead.
+    redirect_slashes=False,
 )
 
 # Allow the x402 browser payment widget to read PAYMENT-REQUIRED and related headers.
@@ -309,6 +313,33 @@ class ForwardedProtoMiddleware:
 
 
 app.add_middleware(ForwardedProtoMiddleware)
+
+# Exact paid routes (must match the keys in `routes`, minus the "GET " verb).
+PAID_CANONICAL = {"/gas", "/eth-price", "/block-number", "/gas-predict", "/whale-watch", "/x402-test"}
+
+
+class CanonicalPaidPathMiddleware:
+    """Pure-ASGI, outermost (added last). The x402 SDK matches paid routes case-insensitively and
+    with repeated/trailing slashes collapsed, but FastAPI routes exact paths. A non-canonical form
+    of a paid path (trailing or doubled slash, upper/mixed case) gets 404 BEFORE any 402 challenge,
+    verify or settle. Exact paths, free routes and every other path pass through untouched."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            # The SDK drops anything after "?" or "#" in the decoded path, so do the same here.
+            bare = path.split("?")[0].split("#")[0]
+            norm = (re.sub(r"/+", "/", bare).rstrip("/") or "/").lower()
+            if norm in PAID_CANONICAL and path != norm:
+                resp = JSONResponse({"detail": "Not Found"}, status_code=404)
+                return await resp(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(CanonicalPaidPathMiddleware)
 
 CHAINS = {
     "base": "https://mainnet.base.org",

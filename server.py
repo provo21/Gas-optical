@@ -436,6 +436,16 @@ def _cache_set(key: str, value, ttl: float = CACHE_TTL):
     return value
 
 
+def _upstream_unavailable(endpoint: str) -> JSONResponse:
+    """O2: an upstream data source failed or returned nothing. Answer 503 (>= 400) so the x402
+    middleware does not settle: the buyer is verified but never charged. Never cached."""
+    return JSONResponse(
+        status_code=503,
+        content={"error": "upstream_unavailable", "endpoint": endpoint, "charged": False},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 async def fetch_gas_gwei(rpc: str) -> float:
     payload = {"jsonrpc": "2.0", "method": "eth_gasPrice", "params": [], "id": 1}
     async with httpx.AsyncClient(timeout=10.0) as client:
@@ -482,7 +492,9 @@ async def fetch_whale_transfers(threshold_eth: float = 1000.0, limit: int = 20) 
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(CHAINS["base"], json=payload)
         resp.raise_for_status()
-        block = resp.json().get("result") or {}
+        block = resp.json().get("result")
+    if not isinstance(block, dict):  # O2: RPC error / null result is an upstream failure, not "zero whales"
+        raise ValueError("eth_getBlockByNumber returned no block")
 
     transfers = []
     for tx in block.get("transactions", []):
@@ -520,6 +532,8 @@ async def gas():
                 GAS_HISTORY.append({"t": time.time(), "gwei": gwei})
         except Exception:
             result[name] = None
+    if any(v is None for v in result.values()):  # O2: null chain value -> 503, no settle
+        return _upstream_unavailable("gas")
     payload = {**result, "timestamp": int(time.time())}
     return _cache_set("gas", payload)
 
@@ -533,6 +547,8 @@ async def eth_price():
         usd = await fetch_eth_price_usd()
     except Exception:
         usd = None
+    if usd is None:  # O2
+        return _upstream_unavailable("eth-price")
     payload = {"usd": usd, "timestamp": int(time.time())}
     return _cache_set("eth-price", payload)
 
@@ -546,6 +562,8 @@ async def block_number():
         n = await fetch_block_number()
     except Exception:
         n = None
+    if n is None:  # O2
+        return _upstream_unavailable("block-number")
     payload = {"block_number": n, "timestamp": int(time.time())}
     return _cache_set("block-number", payload)
 
@@ -560,6 +578,8 @@ async def gas_predict():
     except Exception:
         current = None
         base_fee = None
+    if current is None:  # O2
+        return _upstream_unavailable("gas-predict")
 
     samples = list(GAS_HISTORY)
     if len(samples) >= 3 and current is not None:
@@ -602,7 +622,7 @@ async def whale_watch():
     try:
         transfers = await fetch_whale_transfers(threshold_eth=1000.0, limit=20)
     except Exception:
-        transfers = []
+        return _upstream_unavailable("whale-watch")  # O2
     payload = {
         "threshold_eth": 1000.0,
         "transfers": transfers,

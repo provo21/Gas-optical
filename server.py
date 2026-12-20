@@ -33,9 +33,71 @@ SANDBOX_URL = os.environ.get("X402_SANDBOX_URL", "").strip()
 ORACLE_LOG_DIR = os.environ.get("ORACLE_LOG_DIR", "/tmp/oracle_logs")
 ORACLE_SUMMARY_FILE = os.path.join(ORACLE_LOG_DIR, "daily_summary.json")
 
+# /v1/token-security isolated configuration (Board L591, L595, L599, L600)
+from token_security_config import (
+    RECOMMENDED_ACTION_ENABLED,
+    TOKEN_SECURITY_PRICE_DECIMAL,
+    get_token_security_pay_to,
+    get_token_security_redis_url,
+    validate_pay_to_isolation,
+)
+from token_security_engine import TokenSecurityAnalyzer, get_methodology_payload
+from token_security_facilitator import X402FacilitatorAdapter
+from token_security_store import (
+    OnChainNonceChecker,
+    TokenSecurityPaymentCoordinator,
+    TokenSecurityRecoveryStore,
+)
+
+TOKEN_SECURITY_PAY_TO = get_token_security_pay_to()
+validate_pay_to_isolation(TOKEN_SECURITY_PAY_TO, PAY_TO)
+
+TOKEN_SECURITY_BAZAAR_EXTENSION = declare_discovery_extension(
+    input={"chain": "base", "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"},
+    input_schema={
+        "type": "object",
+        "properties": {
+            "chain": {"type": "string", "enum": ["base"], "description": "Base mainnet only at launch."},
+            "address": {"type": "string", "pattern": "^0x[0-9a-fA-F]{40}$", "description": "ERC-20 token contract address on Base."},
+        },
+        "required": ["chain", "address"],
+        "additionalProperties": False,
+    },
+    output=OutputConfig(
+        example={
+            "schema_version": "1.0",
+            "chain": "base",
+            "chain_id": 8453,
+            "grade": "CLEAR",
+            "verdict": "SAFE",
+            "risk_score": 0,
+            "reason_codes": [],
+            "evidence": [],
+            "freshness": {"block_number": 72306000, "cache_ttl_seconds": 60, "from_cache": False},
+            "verdict_hash": "0x0000000000000000000000000000000000000000000000000000000000000000",
+        }
+    ),
+)
+
 # create_facilitator_config() reads your CDP API key and authenticates verify
 # and settle against the CDP Facilitator. It does not create a receiving wallet.
-server = x402ResourceServer(HTTPFacilitatorClient(create_facilitator_config()))
+_facilitator_client = HTTPFacilitatorClient(create_facilitator_config())
+server = x402ResourceServer(_facilitator_client)
+
+# Lazy Redis store & coordinator strictly scoped to /v1/token-security (NEVER touched by /gas)
+token_security_store = TokenSecurityRecoveryStore(get_token_security_redis_url())
+token_security_nonce_checker = OnChainNonceChecker()
+token_security_analyzer = TokenSecurityAnalyzer()
+token_security_coordinator = TokenSecurityPaymentCoordinator(
+    store=token_security_store,
+    nonce_checker=token_security_nonce_checker,
+    facilitator=X402FacilitatorAdapter(_facilitator_client),
+    analyzer=token_security_analyzer,
+    pay_to=TOKEN_SECURITY_PAY_TO,
+    public_url=PUBLIC_URL,
+    bazaar_extension=TOKEN_SECURITY_BAZAAR_EXTENSION,
+    enforce_aof=True,
+)
 server.register(NETWORK, ExactEvmServerScheme())
 # Enriches each route's Bazaar declaration with its HTTP method and path params.
 server.register_extension(bazaar_resource_server_extension)
@@ -315,7 +377,7 @@ class ForwardedProtoMiddleware:
 app.add_middleware(ForwardedProtoMiddleware)
 
 # Exact paid routes (must match the keys in `routes`, minus the "GET " verb).
-PAID_CANONICAL = {"/gas", "/eth-price", "/block-number", "/gas-predict", "/whale-watch", "/x402-test"}
+PAID_CANONICAL = {"/gas", "/eth-price", "/block-number", "/gas-predict", "/whale-watch", "/x402-test", "/v1/token-security"}
 
 
 class CanonicalPaidPathMiddleware:
@@ -362,12 +424,13 @@ KNOWN_WHALE_WALLETS = {
 
 # x402 payment metadata for the OpenAPI spec (x402scan discovery).
 PAID_PATHS = {
-    "/gas": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Live multi-chain gas prices"},
-    "/eth-price": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Live ETH price in USD"},
-    "/block-number": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Latest Base block number"},
-    "/gas-predict": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "One-hour Base gas forecast"},
-    "/whale-watch": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "Large Base whale transfers"},
-    "/x402-test": {"amount": "0.001", "asset": "USDC", "network": "base", "summary": "x402 client test: JSON receipt of what was sent and settled"},
+    "/gas": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "Live multi-chain gas prices"},
+    "/eth-price": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "Live ETH price in USD"},
+    "/block-number": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "Latest Base block number"},
+    "/gas-predict": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "One-hour Base gas forecast"},
+    "/whale-watch": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "Large Base whale transfers"},
+    "/x402-test": {"amount": "0.001", "asset": "USDC", "network": "base", "payTo": PAY_TO, "summary": "x402 client test: JSON receipt of what was sent and settled"},
+    "/v1/token-security": {"amount": TOKEN_SECURITY_PRICE_DECIMAL, "asset": "USDC", "network": "base", "payTo": TOKEN_SECURITY_PAY_TO, "summary": "Base mainnet token security oracle (CLEAR/WATCH/RISK/TOXIC)"},
 }
 
 PAYMENT_402 = {
@@ -410,6 +473,7 @@ def custom_openapi():
                 "price": meta["amount"],
                 "asset": meta["asset"],
                 "network": meta["network"],
+                "payTo": meta["payTo"],
                 "protocol": "x402",
             }
             operation.setdefault("responses", {})["402"] = PAYMENT_402
@@ -678,12 +742,13 @@ async def oracle():
             "Base mainnet), which returns a JSON receipt of what your client sent and what settled."
         ),
         "paid_endpoints": [
-            {"method": "GET", "path": "/gas", "url": f"{PUBLIC_URL}/gas", "price_usd": "0.001"},
-            {"method": "GET", "path": "/eth-price", "url": f"{PUBLIC_URL}/eth-price", "price_usd": "0.001"},
-            {"method": "GET", "path": "/block-number", "url": f"{PUBLIC_URL}/block-number", "price_usd": "0.001"},
-            {"method": "GET", "path": "/gas-predict", "url": f"{PUBLIC_URL}/gas-predict", "price_usd": "0.001"},
-            {"method": "GET", "path": "/whale-watch", "url": f"{PUBLIC_URL}/whale-watch", "price_usd": "0.001"},
-            {"method": "GET", "path": "/x402-test", "url": f"{PUBLIC_URL}/x402-test", "price_usd": "0.001"},
+            {"method": "GET", "path": "/gas", "url": f"{PUBLIC_URL}/gas", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/eth-price", "url": f"{PUBLIC_URL}/eth-price", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/block-number", "url": f"{PUBLIC_URL}/block-number", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/gas-predict", "url": f"{PUBLIC_URL}/gas-predict", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/whale-watch", "url": f"{PUBLIC_URL}/whale-watch", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/x402-test", "url": f"{PUBLIC_URL}/x402-test", "price_usd": "0.001", "pay_to": PAY_TO},
+            {"method": "GET", "path": "/v1/token-security", "url": f"{PUBLIC_URL}/v1/token-security", "price_usd": TOKEN_SECURITY_PRICE_DECIMAL, "pay_to": TOKEN_SECURITY_PAY_TO},
         ],
         "sandbox": {
             "network": "eip155:84532",
@@ -696,9 +761,31 @@ async def oracle():
     }
 
 
-@app.get("/.well-known/x402")
-async def well_known_x402():
-    manifest = {
+@app.get("/v1/token-security")
+async def token_security(
+    request: Request,
+    chain: str | None = None,
+    address: str | None = None,
+):
+    """Paid ($0.03 USDC on Base) token security oracle with Redis AOF recovery and L600 fixes."""
+    payment_header = request.headers.get("payment-signature") or request.headers.get("x-payment")
+    return await token_security_coordinator.handle_request(
+        chain=chain,
+        address=address,
+        query_params=dict(request.query_params),
+        payment_header=payment_header,
+        resource_url=f"{PUBLIC_URL}/v1/token-security",
+    )
+
+
+@app.get("/v1/token-security/methodology")
+async def token_security_methodology():
+    """Free scoring methodology and reason_code catalogue for /v1/token-security."""
+    return JSONResponse(get_methodology_payload())
+
+
+def _x402_manifest_payload() -> dict:
+    return {
         "version": 1,
         "resources": [
             f"{PUBLIC_URL}/gas",
@@ -707,10 +794,29 @@ async def well_known_x402():
             f"{PUBLIC_URL}/gas-predict",
             f"{PUBLIC_URL}/whale-watch",
             f"{PUBLIC_URL}/x402-test",
+            f"{PUBLIC_URL}/v1/token-security",
         ],
-        "instructions": "Start free at GET /oracle. Pay $0.001 USDC on Base for any route; GET /x402-test returns a JSON receipt for testing your x402 client. See PAYMENT-REQUIRED header.",
+        "instructions": (
+            "Start free at GET /oracle. Gas routes cost $0.001 USDC on Base (payTo: gas oracle). "
+            "GET /v1/token-security?chain=base&address=0x... costs $0.03 USDC on Base (payTo: dedicated Safe). "
+            "See PAYMENT-REQUIRED header on each route."
+        ),
     }
-    return JSONResponse(manifest)
+
+
+@app.get("/.well-known/x402")
+async def well_known_x402():
+    return JSONResponse(_x402_manifest_payload())
+
+
+@app.get("/.well-known/x402.json")
+async def well_known_x402_json():
+    return JSONResponse(_x402_manifest_payload())
+
+
+@app.get("/x402.json")
+async def x402_json():
+    return JSONResponse(_x402_manifest_payload())
 
 
 if __name__ == "__main__":

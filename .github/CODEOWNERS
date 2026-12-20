@@ -1,0 +1,7 @@
+# Only the repository owner (@provo21) may approve changes to CI enforcement,
+# CODEOWNERS itself, clearance governance, or the deploy-time RECOMMENDED_ACTION_ENABLED config.
+/.github/CODEOWNERS @provo21
+/.github/workflows/ @provo21
+/clearance/ @provo21
+/token_security_config.py @provo21
+/scripts/check_clearance.py @provo21

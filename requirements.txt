@@ -3,3 +3,5 @@ x402[evm,svm,fastapi,extensions]
 uvicorn
 httpx
 apscheduler
+redis>=5.0.0
+eth-utils

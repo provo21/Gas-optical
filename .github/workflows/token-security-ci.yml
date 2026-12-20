@@ -1,0 +1,26 @@
+name: Token Security Oracle CI (Clearance + G2 + G3 + Demand Gate)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pytest-asyncio fakeredis cryptography
+      - name: Clearance Governance Gate
+        run: python scripts/check_clearance.py
+      - name: G2 Consistency Gate (Manifests / OpenAPI / Bazaar / 402)
+        run: python scripts/check_g2_consistency.py
+      - name: G3 + Demand Gate Automated Test Suite
+        run: pytest -v tests/test_token_security_g3.py tests/test_demand_gate_dryrun.py

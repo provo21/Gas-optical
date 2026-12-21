@@ -468,8 +468,9 @@ async def test_flag_off_rejects_trade_params_free_400_and_uncharged_errors():
 
 
 def test_startup_guard_blocks_payto_collision():
-    with pytest.raises(RuntimeError):
-        cfg.validate_pay_to_isolation(cfg.GAS_ORACLE_LEGACY_PAY_TO, "0x9999999999999999999999999999999999999999")
+    # Temporary owner-directed relaxation (Dec 20, 2026): legacy gas payTo 0x398e...64cc allowed for now.
+    cfg.validate_pay_to_isolation(cfg.GAS_ORACLE_LEGACY_PAY_TO, "0x9999999999999999999999999999999999999999")
+    cfg.validate_pay_to_isolation(cfg.GAS_ORACLE_LEGACY_PAY_TO.upper().replace("0X", "0x"), cfg.GAS_ORACLE_LEGACY_PAY_TO)
     with pytest.raises(RuntimeError):
         cfg.validate_pay_to_isolation("0x1111111111111111111111111111111111111111", "0x1111111111111111111111111111111111111111")
     cfg.validate_pay_to_isolation("0x2222222222222222222222222222222222222222", cfg.GAS_ORACLE_LEGACY_PAY_TO)
@@ -824,3 +825,13 @@ async def test_l632_o1_error_402s_include_valid_payment_required_header():
     dec_s = json.loads(base64.b64decode(hdr_s).decode("utf-8"))
     assert "bazaar" not in dec_s["extensions"]["bazaar"]
     assert "info" in dec_s["extensions"]["bazaar"] and "schema" in dec_s["extensions"]["bazaar"]
+
+
+def test_startup_guard_still_blocks_zero_and_usdc_after_relaxation():
+    for gas in (cfg.GAS_ORACLE_LEGACY_PAY_TO, "0x9999999999999999999999999999999999999999", ""):
+        with pytest.raises(RuntimeError):
+            cfg.validate_pay_to_isolation(cfg.ZERO_ADDRESS, gas)
+        with pytest.raises(RuntimeError):
+            cfg.validate_pay_to_isolation(cfg.USDC_BASE_ADDRESS, gas)
+        with pytest.raises(RuntimeError):
+            cfg.validate_pay_to_isolation(cfg.USDC_BASE_ADDRESS.lower(), gas)

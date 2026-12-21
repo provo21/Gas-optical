@@ -69,7 +69,7 @@ def get_token_security_redis_url() -> str:
 
 
 def validate_pay_to_isolation(token_pay_to: str, gas_pay_to: str) -> None:
-    """Startup guard (G1 + XTRS D2): block token_payTo == zero, USDC contract, gas_payTo, or legacy gas payTo."""
+    """Startup guard (G1 + XTRS D2): block token_payTo == zero or the USDC contract, and block gas_payTo except the temporarily allowed legacy 0x398e...64cc."""
     if not token_pay_to:
         return  # Route stays unconfigured / fails closed with 503 if not set
     if not ADDRESS_RE.match(token_pay_to):
@@ -79,7 +79,13 @@ def validate_pay_to_isolation(token_pay_to: str, gas_pay_to: str) -> None:
         raise RuntimeError("TOKEN_SECURITY_PAY_TO cannot be the zero address")
     if norm_token == USDC_BASE_ADDRESS.lower():
         raise RuntimeError("Startup guard: TOKEN_SECURITY_PAY_TO cannot be the Base USDC token contract")
-    if gas_pay_to and norm_token == gas_pay_to.lower():
+    if (
+        gas_pay_to
+        and norm_token == gas_pay_to.lower()
+        and norm_token != GAS_ORACLE_LEGACY_PAY_TO.lower()  # temporary relaxation, see below
+    ):
         raise RuntimeError("Startup guard: TOKEN_SECURITY_PAY_TO must not equal gas oracle X402_PAY_TO")
-    if norm_token == GAS_ORACLE_LEGACY_PAY_TO.lower():
-        raise RuntimeError("Startup guard: TOKEN_SECURITY_PAY_TO must not equal legacy gas oracle payTo 0x398e...64cc")
+    # TEMPORARY owner-directed relaxation (Bryan Provencal, Sun Dec 20, 2026 10:58 PM ET):
+    # "Relax the startup guard and route Token Security Oracle to 0x398e82d93748e54af6434bd854473f95b5de64cc for now".
+    # The legacy gas oracle payTo 0x398e...64cc is allowed for now, including when it equals the gas X402_PAY_TO.
+    # Zero address and the Base USDC token contract remain strictly blocked above.
